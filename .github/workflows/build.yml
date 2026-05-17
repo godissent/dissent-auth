@@ -1,0 +1,88 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # needed for tag-push releases
+
+jobs:
+  reproducibility-check:
+    runs-on: ubuntu-latest
+    container:
+      # Must match the EGo version used by the GitLab CI job that builds
+      # the enclave binary running at auth.anonpop.com. Bump in lockstep.
+      image: ghcr.io/edgelesssys/ego-dev:v1.8.1
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4.3.1
+
+      - name: Build dissent-auth + assert MRENCLAVE
+        run: make all
+
+      - name: Re-collect MRENCLAVE for release notes
+        id: mre
+        run: |
+          mre=$(ego uniqueid build/dissent-auth)
+          echo "dissent_auth_mrenclave=${mre}" >> "$GITHUB_OUTPUT"
+          echo "dissent-auth: ${mre}"
+
+      - name: Upload signed enclave artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: dissent-auth
+          path: |
+            build/dissent-auth
+            enclave/mrenclaves/
+          if-no-files-found: error
+
+      - name: Attach to existing release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
+        with:
+          files: |
+            build/dissent-auth
+
+      - name: Create release for tag push
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          body: |
+            Automated release built by GitHub Actions from tag `${{ github.ref_name }}`.
+
+            **Expected MRENCLAVE** — verify with:
+
+            ```
+            curl -s https://auth.anonpop.com/attestation \
+              | jq -r .quote_b64 | base64 -d \
+              | dd bs=1 skip=128 count=32 2>/dev/null | xxd -p -c 64
+            ```
+
+            ```
+            dissent-auth        ${{ steps.mre.outputs.dissent_auth_mrenclave }}
+            ```
+
+            This is the byte sequence EGo signs into the enclave
+            measurement that auth.anonpop.com's `/attestation`
+            endpoint attests to clients.
+
+            To reproduce locally:
+
+            ```
+            git clone https://github.com/godissent/dissent-auth.git
+            cd dissent-auth
+            docker run --rm -v "$PWD":/src -w /src ghcr.io/edgelesssys/ego-dev:v1.8.1 make all
+            ```
+
+            Built with EGo v1.8.1 (linux/amd64).
+          files: |
+            build/dissent-auth

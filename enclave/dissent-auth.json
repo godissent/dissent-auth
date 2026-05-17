@@ -1,0 +1,21 @@
+{
+    "exe": "dissent-auth",
+    "key": "private.pem",
+    "debug": false,
+    "heapSize": 512,
+    "productID": 1,
+    "securityVersion": 1,
+    "mounts": [
+        {"source": "/var/lib/dissent-auth", "target": "/var/lib/dissent-auth", "type": "hostfs", "readOnly": false},
+        {"source": "/etc/dissent", "target": "/etc/dissent", "type": "hostfs", "readOnly": true},
+        {"source": "/etc/ssl/certs", "target": "/etc/ssl/certs", "type": "hostfs", "readOnly": true}
+    ],
+    "env": [
+        {"name": "DISSENT_AUTH_LISTEN", "fromHost": true},
+        {"name": "DISSENT_AUTH_TLS_CERT", "fromHost": true},
+        {"name": "DISSENT_AUTH_TLS_KEY", "fromHost": true},
+        {"name": "DISSENT_AUTH_ADMIN_SECRET", "fromHost": true},
+        {"name": "DISSENT_AUTH_SEALED_STATE", "fromHost": true},
+        {"name": "DISSENT_AUTH_BMAIL_URL", "fromHost": true}
+    ]
+}
