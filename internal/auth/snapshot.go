@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -29,11 +28,17 @@ type CoreSnapshot struct {
 	// matching #[serde(with = "..base64..")] attribute on this
 	// field. Lock that here too — see manifest.go for the
 	// matching code path.
-	ManifestSKSeedB64 string              `json:"manifest_sk_seed"`
-	AdminSecret       string              `json:"admin_secret"`
-	Revoked           []string            `json:"revoked"`
-	Rate              map[string]*Bucket  `json:"rate"`
-	Regions           map[string]*Region  `json:"regions"`
+	ManifestSKSeedB64 string `json:"manifest_sk_seed"`
+	AdminSecret       string `json:"admin_secret"`
+	// Base64 per-deployment HMAC salt for identityKey. Optional:
+	// its ABSENCE marks a legacy snapshot whose Revoked/Rate keys
+	// are raw bmail addresses — FromSnapshot then migrates them to
+	// HMAC keys under a freshly-generated salt. Present ⇒ Revoked/
+	// Rate are already HMAC keys, loaded as-is.
+	IdentitySalt string             `json:"identity_salt,omitempty"`
+	Revoked      []string           `json:"revoked"`
+	Rate         map[string]*Bucket `json:"rate"`
+	Regions      map[string]*Region `json:"regions"`
 	// AuthAttestation pin survives restarts. Without persistence,
 	// every bounce of the binary would silently drop the manifest
 	// back to version=1 (no pin), and clients depending on the v2
@@ -68,6 +73,7 @@ func (c *CoreState) Snapshot() (*CoreSnapshot, error) {
 		IssuerSKPEM:       pem,
 		ManifestSKSeedB64: base64.StdEncoding.EncodeToString(c.manifestKey.Seed()),
 		AdminSecret:       c.adminSecret,
+		IdentitySalt:      base64.StdEncoding.EncodeToString(c.identitySalt),
 		Revoked:           make([]string, 0, len(c.revoked)),
 		Rate:              make(map[string]*Bucket, len(c.rate)),
 		Regions:           make(map[string]*Region, len(c.regions)),
@@ -120,13 +126,37 @@ func FromSnapshot(snap *CoreSnapshot) (*CoreState, error) {
 	c.SetIssuer(issuer)
 	c.SetManifestKey(mk)
 
+	// A snapshot WITH an identity_salt already has HMAC-keyed
+	// revoked/rate maps — adopt the salt and load the keys as-is.
+	// A snapshot WITHOUT one is legacy (raw-address keys): keep the
+	// fresh salt NewCoreState generated and re-key each entry through
+	// identityKey so the raw addresses never re-enter the maps. The
+	// next saveSnapshot persists the salt + hashed keys, so this
+	// migration runs exactly once.
+	legacy := snap.IdentitySalt == ""
+	if !legacy {
+		salt, err := base64.StdEncoding.DecodeString(snap.IdentitySalt)
+		if err != nil {
+			return nil, fmt.Errorf("FromSnapshot: identity_salt b64: %w", err)
+		}
+		c.identitySalt = salt
+	}
+
 	c.mu.Lock()
 	for _, addr := range snap.Revoked {
-		c.revoked[strings.ToLower(addr)] = struct{}{}
+		if legacy {
+			c.revoked[c.identityKey(addr)] = struct{}{}
+		} else {
+			c.revoked[addr] = struct{}{}
+		}
 	}
 	for k, b := range snap.Rate {
 		cp := *b
-		c.rate[k] = &cp
+		if legacy {
+			c.rate[c.identityKey(k)] = &cp
+		} else {
+			c.rate[k] = &cp
+		}
 	}
 	for name, r := range snap.Regions {
 		cp := *r

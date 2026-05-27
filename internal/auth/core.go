@@ -22,7 +22,11 @@
 package auth
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"strings"
 	"sync"
 	"time"
@@ -30,9 +34,9 @@ import (
 
 // Rate limit window + ceiling for token mints, per address.
 const (
-	RateWindow            = 24 * time.Hour
-	DefaultRateLimit      = 200
-	HeartbeatMaxAge       = 90 * time.Second
+	RateWindow       = 24 * time.Hour
+	DefaultRateLimit = 200
+	HeartbeatMaxAge  = 90 * time.Second
 )
 
 // CoreError is the small set of categorical failures the trust
@@ -77,10 +81,10 @@ func IsRateLimitedErr(err error) (uint64, uint64, bool) {
 // with Rust's crate::auth::core::Region — same field names, same
 // optional handling, same JSON output bytes.
 type Region struct {
-	Name           string        `json:"name"`
-	Endpoint       string        `json:"endpoint"`
-	NoisePubkeyB64 string        `json:"noise_pubkey_b64"`
-	AddedAt        uint64        `json:"added_at"`
+	Name           string `json:"name"`
+	Endpoint       string `json:"endpoint"`
+	NoisePubkeyB64 string `json:"noise_pubkey_b64"`
+	AddedAt        uint64 `json:"added_at"`
 	// V2 multi-server. Omitted from JSON when empty so the v1 schema
 	// byte-identity holds — critical: dissent clients verify a
 	// detached Ed25519 signature over these bytes, so a stray field
@@ -179,11 +183,19 @@ type CoreState struct {
 
 	mu sync.RWMutex // protects every map below
 
-	revoked      map[string]struct{}
-	rate         map[string]*Bucket
-	rateLimit    uint64
-	regions      map[string]*Region     // admin-curated, persistent
-	liveServers  map[string]*LiveServer // heartbeat-driven, GC'd
+	// Per-deployment HMAC salt for identityKey. Set once at boot
+	// (fresh on first run, restored from the sealed snapshot on
+	// reload) and never mutated after, so identityKey reads it
+	// without taking mu. The rate + revoked maps are keyed by
+	// HMAC(identitySalt, lowercased-address), NOT the raw bmail
+	// email — so the sealed snapshot never contains a raw address.
+	identitySalt []byte
+
+	revoked     map[string]struct{}
+	rate        map[string]*Bucket
+	rateLimit   uint64
+	regions     map[string]*Region     // admin-curated, persistent
+	liveServers map[string]*LiveServer // heartbeat-driven, GC'd
 
 	// Issuer keypair (RSA, blind-sign tokens). Set by the host
 	// during boot after unsealing or first-run generation; before
@@ -234,14 +246,37 @@ type CoreState struct {
 // so the EGo sealing path can fill keys from a sealed blob or, on
 // first run, generate them and re-seal.
 func NewCoreState(adminSecret string) *CoreState {
-	return &CoreState{
-		adminSecret: adminSecret,
-		revoked:     make(map[string]struct{}),
-		rate:        make(map[string]*Bucket),
-		rateLimit:   DefaultRateLimit,
-		regions:     make(map[string]*Region),
-		liveServers: make(map[string]*LiveServer),
+	// Fresh identity salt. On a snapshot reload, FromSnapshot
+	// overrides this with the persisted salt (or, for a legacy
+	// snapshot without one, keeps this fresh salt and migrates the
+	// raw-address keys onto it). 32 bytes from crypto/rand; the
+	// process cannot meaningfully continue if the CSPRNG fails.
+	salt := make([]byte, 32)
+	if _, err := rand.Read(salt); err != nil {
+		panic("auth: crypto/rand failed generating identity salt: " + err.Error())
 	}
+	return &CoreState{
+		adminSecret:  adminSecret,
+		identitySalt: salt,
+		revoked:      make(map[string]struct{}),
+		rate:         make(map[string]*Bucket),
+		rateLimit:    DefaultRateLimit,
+		regions:      make(map[string]*Region),
+		liveServers:  make(map[string]*LiveServer),
+	}
+}
+
+// identityKey maps a caller identity (a bmail email address, or a
+// VP.NET opaque subscriber key) to the key under which we store its
+// rate-limit + revocation state. We HMAC under the per-deployment
+// identitySalt so the sealed snapshot holds only opaque tags — even
+// if the enclave seal key were ever compromised, the at-rest data
+// reveals no raw emails. Lowercased first to preserve bmail
+// canonicalization (same address → same key regardless of case).
+func (c *CoreState) identityKey(address string) string {
+	mac := hmac.New(sha256.New, c.identitySalt)
+	mac.Write([]byte(strings.ToLower(address)))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 // AdminOK returns true if `bearer` matches the configured admin
@@ -270,9 +305,10 @@ func (c *CoreState) AdminOK(bearer string) bool {
 // comparison is case-insensitive — addresses are bmail-canonicalized
 // to lowercase before insertion.
 func (c *CoreState) IsRevoked(address string) bool {
+	key := c.identityKey(address)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	_, ok := c.revoked[strings.ToLower(address)]
+	_, ok := c.revoked[key]
 	return ok
 }
 
@@ -280,7 +316,7 @@ func (c *CoreState) IsRevoked(address string) bool {
 // change (so the host knows to flush to the sealed blob), false if
 // it was already revoked.
 func (c *CoreState) Revoke(address string) bool {
-	norm := strings.ToLower(address)
+	norm := c.identityKey(address)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, ok := c.revoked[norm]; ok {
@@ -300,7 +336,7 @@ func (c *CoreState) Revoke(address string) bool {
 // Buckets whose window has fully elapsed get garbage-collected in
 // the same write lock so the map can't unboundedly grow over time.
 func (c *CoreState) Charge(address string, n uint64, now time.Time) error {
-	norm := strings.ToLower(address)
+	norm := c.identityKey(address)
 	c.mu.RLock()
 	_, revoked := c.revoked[norm]
 	c.mu.RUnlock()
